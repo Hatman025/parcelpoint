@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.coverage
+# Build outputs from the pipeline
+sbom.*.json
+image.tar.gz
+# Terraform: state can contain secrets, never commit it
+infra/.terraform/
+infra/*.tfstate
+infra/*.tfstate.*
+infra/*.tfvars
