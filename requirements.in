@@ -1,0 +1,8 @@
+# Direct dependencies only. requirements.txt is generated from this file with
+# pip-compile --generate-hashes. Never edit requirements.txt by hand.
+fastapi==0.165.1
+uvicorn==0.55.0
+boto3==1.44.18
+# Held back on purpose: opentelemetry-api 1.46.0 changed get_logger() and
+# breaks FastAPI 0.165.1 request handling. Remove this line once FastAPI fixes it.
+opentelemetry-api==1.45.3

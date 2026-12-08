@@ -1,0 +1,7 @@
+# Test and tooling packages. Not shipped in the container image.
+# Install the app's locked dependencies first:
+#   pip install --require-hashes -r requirements.txt
+pytest==9.2.0
+pytest-cov==7.1.0
+httpx2==2.18.0
+pip-tools==7.7.0

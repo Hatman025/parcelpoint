@@ -1,0 +1,56 @@
+# Project-specific Semgrep rules. They run together with the public
+# p/python ruleset in CI. Each rule encodes a mistake we never want back.
+rules:
+  - id: secret-compared-with-equals
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Comparing a secret with == leaks timing information.
+      Use hmac.compare_digest() instead.
+    patterns:
+      - pattern-either:
+          - pattern: $A == $B
+          - pattern: $A != $B
+      - metavariable-regex:
+          metavariable: $B
+          regex: (?i)(api_?key|token|secret|password|\bkey\b)
+
+  - id: personal-data-in-logs
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Do not write personal data (recipient name) to logs. Log the tracking code instead.
+    pattern-either:
+      - pattern: $LOG.$METHOD(..., <... $X["recipient_name"] ...>, ...)
+      - pattern: $LOG.$METHOD(..., <... $X.recipient_name ...>, ...)
+
+  - id: exception-detail-returned-to-client
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Returning exception text to the client can leak internals.
+      Log it and return a generic message.
+    patterns:
+      - pattern-inside: |
+          try:
+            ...
+          except $E as $ERR:
+            ...
+      - pattern-either:
+          - pattern: JSONResponse(<... $ERR ...>, ...)
+          - pattern: 'HTTPException(..., detail=<... $ERR ...>, ...)'
+
+  - id: shell-true
+    languages: [python]
+    severity: ERROR
+    message: subprocess with shell=True allows command injection. Pass a list and shell=False.
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+
+  - id: dangerous-eval
+    languages: [python]
+    severity: ERROR
+    message: eval()/exec() run arbitrary code.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+

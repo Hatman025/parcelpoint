@@ -1,0 +1,9 @@
+# Grype settings and accepted risks for the container image.
+# Every ignore entry needs a reason, an owner and a review date in a comment.
+ignore: []
+# Example:
+# ignore:
+#   - vulnerability: CVE-2026-00000
+#     package:
+#       name: libexample
+#     # Reason: not reachable, no fix released. Owner: <name>. Review: 2027-01-31
