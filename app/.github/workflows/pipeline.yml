@@ -1,0 +1,217 @@
+# ParcelPoint DevSecOps pipeline
+#   1. Secrets        TruffleHog (whole git history)
+#   2. Code           pytest + coverage, Semgrep (SAST)
+#   3. Dependencies   OSV-Scanner on the hash-locked requirements
+#   4. Infrastructure terraform fmt/validate, Checkov (Terraform, Dockerfile, this workflow)
+#   5. Image          Docker build, Syft SBOM, Grype scan of that SBOM
+#   6. Deploy         push the SAME scanned image to ECR, update AWS Lambda, smoke test
+#                     (main branch only, through the "production" environment, OIDC login)
+# Any finding at the gate's threshold fails the run and nothing after it runs.
+name: parcelpoint-pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read # least privilege by default; jobs ask for more only if needed
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Every third-party tool is pinned to an exact version AND digest.
+  # A tag can be moved by an attacker; a digest cannot. Dependabot proposes updates.
+  TRUFFLEHOG_IMAGE: trufflesecurity/trufflehog:3.100.1@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452
+  SEMGREP_IMAGE: semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
+  OSV_IMAGE: ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde
+  CHECKOV_IMAGE: bridgecrew/checkov:3.4.14@sha256:3f1d4443b31f76a125764803a786f1370a0fe84627d531e8890b7b5d35f73511
+  SYFT_IMAGE: anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+  GRYPE_IMAGE: anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c
+
+jobs:
+  secrets-scan:
+    name: 1. Secrets (TruffleHog)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scan the whole git history, not only the last commit
+          persist-credentials: false
+      - name: TruffleHog - fail on any verified, unverified or unknown secret
+        run: |
+          docker run --rm -v "$PWD:/repo" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            "$TRUFFLEHOG_IMAGE" git file:///repo \
+            --results=verified,unverified,unknown --fail --no-update
+
+  code-checks:
+    name: 2. Tests and SAST (pytest, Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements*.txt
+      - name: Install (app dependencies are hash-checked)
+        working-directory: app
+        run: |
+          pip install --require-hashes -r requirements.txt
+          pip install -r requirements-dev.txt
+      - name: Unit tests (fail if coverage < 85%)
+        working-directory: app
+        run: pytest -q --cov=src --cov-fail-under=85
+      - name: Lockfile is up to date with requirements.in
+        working-directory: app
+        run: |
+          # start from the current lock so only real changes show up
+          cp requirements.txt /tmp/requirements.check
+          pip-compile -q --generate-hashes --strip-extras --allow-unsafe \
+            -o /tmp/requirements.check requirements.in
+          diff <(grep -v '^#' requirements.txt) <(grep -v '^#' /tmp/requirements.check) \
+            || { echo "::error::requirements.txt is stale. Run pip-compile (see GUIDE.md 1.2)."; exit 1; }
+      - name: Semgrep - public Python rules + our own rules (fail on any finding)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" \
+            semgrep scan --config p/python --config .semgrep/ \
+            --exclude-rule python.lang.maintainability.useless-inner-function \
+            --error --metrics=off --exclude app/tests app
+        # Exception: that maintainability rule misreads FastAPI's decorated inner
+        # functions (routes, middleware) as unused. It is not a security rule.
+
+  dependency-scan:
+    name: 3. Dependencies (OSV-Scanner)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: OSV-Scanner - fail on any known vulnerability in the locked dependencies
+        run: |
+          docker run --rm -v "$PWD:/src" "$OSV_IMAGE" scan source \
+            --config /src/osv-scanner.toml --lockfile /src/app/requirements.txt
+
+  iac-scan:
+    name: 4. Infrastructure (Terraform, Checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      - name: terraform fmt + validate
+        working-directory: infra
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: Checkov - Terraform, Dockerfile and GitHub Actions (fail on any failed check)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "$CHECKOV_IMAGE" \
+            --directory . --framework terraform dockerfile github_actions \
+            --skip-path infra/.terraform --skip-download --compact --quiet
+
+  build-and-scan:
+    name: 5. Image (build, SBOM, Grype)
+    needs: [secrets-scan, code-checks, dependency-scan, iac-scan] # every gate must pass first
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image (version = commit)
+        run: |
+          docker build --pull --platform linux/amd64 --provenance=false --sbom=false \
+            --build-arg APP_VERSION="${GITHUB_SHA::12}" -t "parcelpoint:${GITHUB_SHA}" app
+      - name: Syft - Software Bill of Materials (what is inside the image)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/out" \
+            "$SYFT_IMAGE" "parcelpoint:${GITHUB_SHA}" \
+            -o syft-json=/out/sbom.syft.json -o spdx-json=/out/sbom.spdx.json
+      - name: Grype - fail on fixable HIGH or CRITICAL vulnerabilities
+        run: |
+          docker run --rm -v "$PWD:/out" "$GRYPE_IMAGE" sbom:/out/sbom.syft.json \
+            --config /out/.grype.yaml --fail-on high --only-fixed
+      - name: Save the scanned image for the deploy job
+        run: docker save "parcelpoint:${GITHUB_SHA}" | gzip > image.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom.*.json
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: image
+          path: image.tar.gz
+          retention-days: 1
+
+  deploy:
+    name: 6. Deploy (AWS Lambda)
+    needs: [build-and-scan]
+    # main branch only, and only once the AWS side exists (Phase 5)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    environment: production # the AWS role only trusts jobs in this environment
+    permissions:
+      contents: read
+      id-token: write # lets GitHub request a short-lived AWS token (OIDC)
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - name: Load the exact image that was scanned
+        run: gunzip -c image.tar.gz | docker load
+
+      - name: Get AWS credentials (OIDC, no stored keys)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Push to ECR (immutable tag = commit)
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          REGISTRY="$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          REMOTE="$REGISTRY/parcelpoint:${GITHUB_SHA::12}"
+          docker tag "parcelpoint:${GITHUB_SHA}" "$REMOTE"
+          docker push "$REMOTE"
+          echo "REMOTE=$REMOTE" >> "$GITHUB_ENV"
+
+      - name: Update the Lambda function
+        run: |
+          aws lambda update-function-code --function-name parcelpoint \
+            --image-uri "$REMOTE" --query LastUpdateStatus --output text
+          aws lambda wait function-updated-v2 --function-name parcelpoint
+          echo "Deployed $REMOTE"
+
+      - name: Smoke test the live URL
+        run: |
+          URL=$(aws lambda get-function-url-config --function-name parcelpoint \
+            --query FunctionUrl --output text)
+          echo "App URL: $URL" | tee -a "$GITHUB_STEP_SUMMARY"
+          WANT="${GITHUB_SHA::12}"
+          for _ in $(seq 1 12); do
+            GOT=$(curl -fsS "$URL" | jq -r .version || true)
+            [ "$GOT" = "$WANT" ] && break
+            echo "live version is '$GOT', waiting for $WANT"; sleep 5
+          done
+          [ "$GOT" = "$WANT" ] || { echo "::error::new version is not live"; exit 1; }
+          curl -fsS "${URL}healthz"
+          # Security checks on the live app, not just the code:
+          curl -sI "${URL}healthz" | grep -qi '^strict-transport-security' \
+            || { echo "::error::security headers missing"; exit 1; }
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${URL}api/v1/shipments" \
+            -H 'Content-Type: application/json' -d '{}')
+          [ "$CODE" = "401" ] || { echo "::error::staff route answered $CODE without a key"; exit 1; }
+          echo "Smoke test passed: version $GOT, headers present, staff route locked"
